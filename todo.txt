@@ -1,0 +1,31 @@
+1) Adattisztítás
+-üres értékek aránya, ezekre valami ötlet a pótlásukra
+-duplikált sorok keresése
+
+
+2) EDA
+célváltozótól függően, de típuskonverziók/új változók létrehozása, aggregálás, kategróiák létrehozása
+(napszak, hétvége-e, összinterakció, téma klasszifikálása)
+ezek vizsgálata különböztő módszerekkel, jó ábrák a diasorra
+
+
+3) Predikciós modell kitalálása
+Különböző modellek kipróbálása:
+regresszió, decision tree, random forest, grad boost
+
+4) Eredmények kiértékelése és vizualizálása
+
+
+
+
+
+
+
+
+
+
+10) Diasor
+- Inspiráció, mi a "célja" a projektnek, miért jó üzletileg
+- Adatok eredete, felépítés, EDA eredményei
+- Modell eredményei
+- Következtetések
