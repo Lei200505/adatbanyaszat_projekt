@@ -25,7 +25,14 @@ regresszió, decision tree, random forest, grad boost
 
 
 10) Diasor
-- Inspiráció, mi a "célja" a projektnek, miért jó üzletileg
-- Adatok eredete, felépítés, EDA eredményei
-- Modell eredményei
+- Inspiráció, mi a "célja" a projektnek, 
+miért jó felismerni a cukorbetegséget, Adatok eredete
+- Adatok felépítés, változók, adatfeldolgozás kellett-e
+EDA eredményei: eloszlások, korrelációk
+- célváltozó bemutatása, eloszlása, aránytalanság accuracy nem elég
+
+- Modell:
+--döntési modell/fával csoportok
+--
+
 - Következtetések
