@@ -32,10 +32,10 @@ EDA eredményei: eloszlások, korrelációk
 - célváltozó bemutatása, eloszlása, aránytalanság accuracy nem elég
 - stratégia ennek a kikerülésére oversampling/undersampling, nagyon
 ha valakit hamisan cukorbetegnek titulálnak, folyamatábra esetleg
+-esetleg magyarazó dia miért szükséges az undersampling oversampling
 - Modell:
 --alkalmazott modellek: logisztikus regresszió, döntesi fa, ranom forest,
 xgbosst, catboost
---döntési modell/fával csoportok
---
+
 
 - Következtetések
