@@ -230,3 +230,6 @@ data/
 
 # CatBoost training artifacts
 catboost_info/
+
+# Local notes
+todo.txt
