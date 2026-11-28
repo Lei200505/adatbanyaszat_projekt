@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
-import os
+import os, shap
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, roc_auc_score
 from sklearn.dummy import DummyClassifier
@@ -17,9 +17,7 @@ os.makedirs("results", exist_ok=True)
 
 # ------------- 1. Adatok betöltése, EDA -----------------------
 
-df = pd.read_csv("diabetes_binary_health_indicators_BRFSS2015.csv")
-
-
+df = pd.read_csv("data/diabetes_binary_health_indicators_BRFSS2015.csv")
 
 print("=====================EDA================================")
 print(f"Betöltött sorok: {df.shape[0]}, oszlopok: {df.shape[1]}")
@@ -137,7 +135,7 @@ def autopct_fmt(pct):
 ax.pie(y, labels=labels, autopct=autopct_fmt, startangle=90,
        colors=["#4C9BE8", "#E8694C"], pctdistance=0.65,
        wedgeprops={"edgecolor": "white", "linewidth": 1.5})
-# Megnézni valóéletben is kb ilyenek-e az eloszlások
+# Valós életben is kb. ilyenek az eloszlások
 ax.set_title("Cukorbetegek eloszlása az adathalmazban", fontsize=13, pad=12)
 plt.tight_layout()
 plt.savefig("results/eda_celvaltozo_pie.png", dpi=150)
@@ -168,15 +166,14 @@ smote = SMOTE(random_state=42)
 X_over, y_over = smote.fit_resample(X_train, y_train)
 print(f"Oversampling (SMOTE) után — 0: {(y_over==0).sum()}, 1: {(y_over==1).sum()}")
 
-# ------------- 4. Modellek betanitasa es kiertekelese -----------------------
+# ------------- 4. Modellek betanítása  -----------------------
 print("==================Modellek===================")
 
-# Baseline: mindig a tobbseget josolja (mindenki egeszseges)
+# Baseline: mindig a többséget jósolja (mindenki egészséges)
 dummy = DummyClassifier(strategy="most_frequent")
 dummy.fit(X_train, y_train)
 y_test_int = y_test.astype(int)
 y_dummy_pred = dummy.predict(X_test)
-y_dummy_prob = np.zeros(len(X_test))  # AUC: mindig 0 valoszinuseg -> AUC = 0.5
 rep_dummy = classification_report(y_test_int, y_dummy_pred, output_dict=True, zero_division=0)
 results = [{
     "Modell":     "Baseline (mindig 0)",
@@ -190,14 +187,14 @@ results = [{
 }]
 print(f"Baseline -- Accuracy: {rep_dummy['accuracy']:.4f}, Recall: {rep_dummy.get('1', {}).get('recall', 0):.4f}")
 
-# Dontes fa: egyszeru modell, eredeti adaton, default kuszob
+# Döntési fa: egyszerű modell, eredeti adaton, default küszöb
 dt = DecisionTreeClassifier(max_depth=3, random_state=42)
 dt.fit(X_train, y_train)
 y_dt_pred = dt.predict(X_test)
 y_dt_prob = dt.predict_proba(X_test)[:, 1]
 rep_dt = classification_report(y_test_int, y_dt_pred, output_dict=True, zero_division=0)
 results.append({
-    "Modell":     "Dontes fa",
+    "Modell":     "Döntési fa",
     "Mintavetel": "Eredeti",
     "AUC":        round(roc_auc_score(y_test_int, y_dt_prob), 4),
     "Kuszob":     0.5,
@@ -206,35 +203,37 @@ results.append({
     "F1":         round(rep_dt.get("1", {}).get("f1-score", 0.0), 4),
     "Accuracy":   round(rep_dt["accuracy"], 4),
 })
-print(f"Dontes fa -- Accuracy: {rep_dt['accuracy']:.4f}, Recall: {rep_dt.get('1', {}).get('recall', 0):.4f}")
+print(f"Döntési fa -- Accuracy: {rep_dt['accuracy']:.4f}, Recall: {rep_dt.get('1', {}).get('recall', 0):.4f}")
 
 # Mindegyik modellt megnézzük az egyes mintavételezett adathalmazokon hogy teljesít
 datasets = {
     "Eredeti":       (X_train, y_train),
     "Undersampling": (X_under, y_under),
     "SMOTE":         (X_over,  y_over),}
-
 models = {
     "XGBoost":  XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1,
                                eval_metric="logloss", random_state=42, verbosity=0),
     "CatBoost": CatBoostClassifier(iterations=200, depth=6, learning_rate=0.1,
                                     random_seed=42, verbose=0),}
 
-# Tanítások
+# Betanítások
+best_cat_model = None
+best_cat_auc = 0
+
 for ds_name, (Xtr, ytr) in datasets.items():
     for model_name, model in models.items():
-        print(f"Tanitas: {model_name} | {ds_name}...")
+        print(f"Tanítás: {model_name} | {ds_name}...")
         model.fit(Xtr, ytr)
 
         y_prob = model.predict_proba(X_test)[:, 1]
         y_test_int = y_test.astype(int)
 
-        # Default 0.5 kuszob eredmenye (megmutatja miert kell resampling)
+        # Default 0.5 küszöb eredménye (megmutatja, miért kell resampling)
         y_pred_05 = (y_prob >= 0.5).astype(int)
         rep_05 = classification_report(y_test_int, y_pred_05, output_dict=True, zero_division=0)
         results.append({
             "Modell":     model_name,
-            "Mintavetel": ds_name + " (0.5 kuszob)",
+            "Mintavetel": ds_name + " (0.5 küszöb)",
             "AUC":        round(roc_auc_score(y_test_int, y_prob), 4),
             "Kuszob":     0.5,
             "Recall":     round(rep_05.get("1", {}).get("recall", 0.0), 4),
@@ -270,24 +269,32 @@ for ds_name, (Xtr, ytr) in datasets.items():
             "Accuracy":   round(report_opt["accuracy"], 4),
         })
 
+        if model_name == "CatBoost" and auc > best_cat_auc:
+            best_cat_auc = auc
+            best_cat_model = model
+
+
+# -------------------- 5. Eredmények kiértékelése -----------------------
+
 # Eredmények összefoglalása
 results_df = pd.DataFrame(results).sort_values("AUC", ascending=False)
-print("=== Eredmenyek osszefoglaloja ===")
+print("================= Eredmények összefoglalója ===============")
 print(results_df.to_string(index=False))
-results_df.to_csv("results/model_eredmenyek.csv", index=False)
 
 cat_df = results_df[results_df["Modell"] == "CatBoost"].copy()
 
-# 1. ABRA: default 0.5 kuszob — eredeti vs undersampling vs SMOTE
-df_05 = cat_df[cat_df["Mintavetel"].str.contains("0.5 kuszob")].copy()
-df_05["Label"] = df_05["Mintavetel"].str.replace(" (0.5 kuszob)", "", regex=False)
+# 1. ÁBRA általános modell mellett a mintavételi stratégiák
+#  — eredeti vs undersampling vs SMOTE
+df_05 = cat_df[cat_df["Mintavetel"].str.contains("0.5 küszöb")].copy()
+df_05["Label"] = df_05["Mintavetel"].str.replace(" (0.5 küszöb)", "", regex=False)
 
 metrics1 = ["Recall", "Precision", "F1", "Accuracy"]
 fig, axes = plt.subplots(1, len(metrics1), figsize=(14, 5))
 for ax, metric in zip(axes, metrics1):
-    bars = ax.bar(df_05["Label"], df_05[metric], color="#4C9BE8", edgecolor="white")
+    bars = ax.bar(df_05["Label"], df_05[metric], color=["#4C9BE8", "#F5A623", "#6BCB77"], edgecolor="white")
     ax.set_ylim(0, 1)
     ax.set_title(metric, fontsize=12)
+    ax.set_xticks(range(len(df_05["Label"])))
     ax.set_xticklabels(df_05["Label"], rotation=20, ha="right")
     for bar in bars:
         ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
@@ -298,12 +305,12 @@ plt.savefig("results/abra1_default_kuszob.png", dpi=150)
 plt.close()
 print("1. abra mentve: results/abra1_default_kuszob.png")
 
-# 2. ABRA: legjobb CatBoost vs Dontes fa vs Dummy Baseline
-best_cat = cat_df[~cat_df["Mintavetel"].str.contains("0.5 kuszob")].sort_values("AUC", ascending=False).iloc[[0]]
+# 2. ÁBRA: legjobb CatBoost vs Döntési fa vs Dummy Baseline
+best_cat = cat_df[~cat_df["Mintavetel"].str.contains("0.5 küszöb")].sort_values("AUC", ascending=False).iloc[[0]]
 baseline_row = results_df[results_df["Modell"] == "Baseline (mindig 0)"].iloc[[0]]
-dt_row = results_df[results_df["Modell"] == "Dontes fa"].iloc[[0]]
+dt_row = results_df[results_df["Modell"] == "Döntési fa"].iloc[[0]]
 df2 = pd.concat([baseline_row, dt_row, best_cat])
-df2["Label"] = ["Dummy baseline", "Dontes fa", "CatBoost"]
+df2["Label"] = ["Dummy baseline", "Döntési fa", "CatBoost"]
 colors2 = ["#999999", "#F5A623", "#4C9BE8"]
 
 metrics2 = ["Recall", "Precision", "F1", "Accuracy", "AUC"]
@@ -316,8 +323,90 @@ for ax, metric in zip(axes, metrics2):
     for bar in bars:
         ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
                 f"{bar.get_height():.2f}", ha="center", fontsize=10)
-plt.suptitle("Legjobb modellünk vs. Dummy", fontsize=13)
+plt.suptitle("Legjobb modellünk vs Baseline vs Dummy", fontsize=13)
 plt.tight_layout()
 plt.savefig("results/abra2_modell_vs_baseline.png", dpi=150)
 plt.close()
 print("2. abra mentve: results/abra2_modell_vs_baseline.png")
+
+# ----------------- 6. Feature importance, SHAP, beeswarm -----------------------
+
+# CatBoost feature importance 
+# — összes változó, hogy látszódjon melyik lényegtelen
+print("==================== Feature importance ===================")
+importances = best_cat_model.get_feature_importance()
+fi_df = pd.DataFrame({
+    "Változó": [hu_names.get(c, c) for c in X.columns],
+    "Fontosság": importances
+}).sort_values("Fontosság", ascending=True)
+
+colors_fi = ["#CCCCCC" if v < 2 else "#4C9BE8" for v in fi_df["Fontosság"]]
+
+fig, ax = plt.subplots(figsize=(8, 8))
+bars = ax.barh(fi_df["Változó"], fi_df["Fontosság"], color=colors_fi, edgecolor="white")
+ax.set_xlabel("Fontosság (%)")
+ax.set_title("CatBoost — változók fontossága", fontsize=13)
+ax.axvline(x=2, color="#999999", linestyle="--", linewidth=1)
+ax.text(2.1, 0.5, "<2% — elhanyagolható", color="#999999", fontsize=8, va="bottom")
+for bar in bars:
+    ax.text(bar.get_width() + 0.1, bar.get_y() + bar.get_height() / 2,
+            f"{bar.get_width():.1f}", va="center", fontsize=8)
+plt.tight_layout()
+plt.savefig("results/feature_importance.png", dpi=150)
+plt.close()
+print("Feature importance ábra mentve: results/feature_importance.png")
+
+
+# SHAP
+print("SHAP érték számítása...")
+X_test_named = X_test.copy()
+X_test_named.columns = [hu_names.get(c, c) for c in X_test.columns]
+
+explainer = shap.TreeExplainer(best_cat_model)
+shap_values = explainer(X_test)
+shap_values.feature_names = [hu_names.get(c, c) for c in X_test.columns]
+
+# Beeswarm ábra — top 14 változó megjelenítve
+# A "Sum of 7 other features" sor a maradék 7 változót összesíti,
+# amelyek a CatBoost feature importance alapján egyenként <2%-ot tesznek ki,
+# tehát a modell szempontjából elhanyagolhatók.
+plt.figure()
+shap.plots.beeswarm(shap_values, max_display=14, show=False)
+plt.xlabel("")
+plt.title("Változók hatása a cukorbetegség kockázatára", fontsize=12)
+plt.tight_layout()
+plt.savefig("results/shap_beeswarm.png", dpi=150, bbox_inches="tight")
+plt.close()
+print("SHAP beeswarm ábra mentve: results/shap_beeswarm.png")
+
+
+# ----------------- 7. Prediabétesz elemzés -----------------------
+print("===================Prediabétesz elemzés====================")
+
+df012 = pd.read_csv("data/diabetes_012_health_indicators_BRFSS2015.csv")
+df012 = df012.drop_duplicates()
+df012 = df012.astype(int)
+
+# nem diabéteszes - 0, prediabétesz - 1, diabéteszes - 2
+nem_cu = df012[df012["Diabetes_012"] == 0].drop(columns=["Diabetes_012"])
+pre = df012[df012["Diabetes_012"] == 1].drop(columns=["Diabetes_012"])
+cu = df012[df012["Diabetes_012"] == 2].drop(columns=["Diabetes_012"])
+
+# Valószínűségek a legjobb CatBoost modellel
+prob_pre = best_cat_model.predict_proba(pre)[:, 1]
+prob_nem = best_cat_model.predict_proba(nem_cu.sample(5000, random_state=42))[:, 1]
+prob_cu  = best_cat_model.predict_proba(cu.sample(min(5000, len(cu)), random_state=42))[:, 1]
+
+# Eloszlás ábra
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.hist(prob_nem, bins=50, alpha=0.6, density=True, color="#4C9BE8", label="Nem cukorbeteg")
+ax.hist(prob_pre, bins=50, alpha=0.6, density=True, color="#F5A623", label="Prediabétesz")
+ax.hist(prob_cu,  bins=50, alpha=0.6, density=True, color="#E8694C", label="Cukorbeteg")
+ax.set_xlabel("Jósolt cukorbetegség valószínűsége")
+ax.set_ylabel("Sűrűség")
+ax.set_title("Modell által jósolt valószínűség prediabéteszes esetekre")
+ax.legend()
+plt.tight_layout()
+plt.savefig("results/prediabetesz.png", dpi=150)
+plt.close()
+print("Prediabétesz ábra mentve: results/prediabetesz.png")

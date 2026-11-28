@@ -227,3 +227,6 @@ __marimo__/
 *.xlsx
 *.parquet
 data/
+
+# CatBoost training artifacts
+catboost_info/
