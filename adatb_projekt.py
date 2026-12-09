@@ -4,9 +4,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import os, shap
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.metrics import classification_report, roc_auc_score, confusion_matrix
 from sklearn.dummy import DummyClassifier
-from sklearn.tree import DecisionTreeClassifier
 from imblearn.over_sampling import SMOTE
 from imblearn.under_sampling import RandomUnderSampler
 from xgboost import XGBClassifier
@@ -153,7 +152,13 @@ X_train, X_test, y_train, y_test = train_test_split(
     X, y_cls, test_size=0.2, random_state=42, stratify=y_cls
 )
 
-print(f"Train méret: {X_train.shape[0]}, Test méret: {X_test.shape[0]}")
+# Validációs halmaz (a train 15%-a, eredeti eloszlással): a CatBoost Precision-alapú
+# korai leállításához és a küszöbválasztáshoz. A mintavételezés csak a maradék train-en történik.
+X_train, X_val, y_train, y_val = train_test_split(
+    X_train, y_train, test_size=0.15, random_state=42, stratify=y_train
+)
+
+print(f"Train méret: {X_train.shape[0]}, Val méret: {X_val.shape[0]}, Test méret: {X_test.shape[0]}")
 print(f"Train arány — 0: {(y_train==0).sum()}, 1: {(y_train==1).sum()}")
 
 # Undersampling
@@ -165,6 +170,12 @@ print(f"\nUndersampling után — 0: {(y_under==0).sum()}, 1: {(y_under==1).sum(
 smote = SMOTE(random_state=42)
 X_over, y_over = smote.fit_resample(X_train, y_train)
 print(f"Oversampling (SMOTE) után — 0: {(y_over==0).sum()}, 1: {(y_over==1).sum()}")
+
+# Háromszoros másolás: a cukorbetegeket (1) simán 3-szor vesszük be
+X_pos, y_pos = X_train[y_train == 1], y_train[y_train == 1]
+X_dup = pd.concat([X_train, X_pos, X_pos])
+y_dup = pd.concat([y_train, y_pos, y_pos])
+print(f"Oversampling (3x) után — 0: {(y_dup==0).sum()}, 1: {(y_dup==1).sum()}")
 
 # ------------- 4. Modellek betanítása  -----------------------
 print("==================Modellek===================")
@@ -187,34 +198,19 @@ results = [{
 }]
 print(f"Baseline -- Accuracy: {rep_dummy['accuracy']:.4f}, Recall: {rep_dummy.get('1', {}).get('recall', 0):.4f}")
 
-# Döntési fa: egyszerű modell, eredeti adaton, default küszöb
-dt = DecisionTreeClassifier(max_depth=3, random_state=42)
-dt.fit(X_train, y_train)
-y_dt_pred = dt.predict(X_test)
-y_dt_prob = dt.predict_proba(X_test)[:, 1]
-rep_dt = classification_report(y_test_int, y_dt_pred, output_dict=True, zero_division=0)
-results.append({
-    "Modell":     "Döntési fa",
-    "Mintavetel": "Eredeti",
-    "AUC":        round(roc_auc_score(y_test_int, y_dt_prob), 4),
-    "Kuszob":     0.5,
-    "Recall":     round(rep_dt.get("1", {}).get("recall", 0.0), 4),
-    "Precision":  round(rep_dt.get("1", {}).get("precision", 0.0), 4),
-    "F1":         round(rep_dt.get("1", {}).get("f1-score", 0.0), 4),
-    "Accuracy":   round(rep_dt["accuracy"], 4),
-})
-print(f"Döntési fa -- Accuracy: {rep_dt['accuracy']:.4f}, Recall: {rep_dt.get('1', {}).get('recall', 0):.4f}")
-
 # Mindegyik modellt megnézzük az egyes mintavételezett adathalmazokon hogy teljesít
 datasets = {
     "Eredeti":       (X_train, y_train),
     "Undersampling": (X_under, y_under),
-    "SMOTE":         (X_over,  y_over),}
+    "SMOTE":         (X_over,  y_over),
+    "Oversampling":  (X_dup,   y_dup),}
 models = {
     "XGBoost":  XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1,
                                eval_metric="logloss", random_state=42, verbosity=0),
-    "CatBoost": CatBoostClassifier(iterations=200, depth=6, learning_rate=0.1,
-                                    random_seed=42, verbose=0),}
+    # Célmetrika: Precision (a validációs halmazon követi, és a legjobb Precision-ű iterációnál áll meg)
+    "CatBoost": CatBoostClassifier(iterations=1000, depth=6, learning_rate=0.1,
+                                    eval_metric="Precision", early_stopping_rounds=50,
+                                    use_best_model=True, random_seed=42, verbose=0),}
 
 # Betanítások
 best_cat_model = None
@@ -223,7 +219,10 @@ best_cat_auc = 0
 for ds_name, (Xtr, ytr) in datasets.items():
     for model_name, model in models.items():
         print(f"Tanítás: {model_name} | {ds_name}...")
-        model.fit(Xtr, ytr)
+        if model_name == "CatBoost":
+            model.fit(Xtr, ytr, eval_set=(X_val, y_val))
+        else:
+            model.fit(Xtr, ytr)
 
         y_prob = model.predict_proba(X_test)[:, 1]
         y_test_int = y_test.astype(int)
@@ -291,7 +290,7 @@ df_05["Label"] = df_05["Mintavetel"].str.replace(" (0.5 küszöb)", "", regex=Fa
 metrics1 = ["Recall", "Precision", "F1", "Accuracy"]
 fig, axes = plt.subplots(1, len(metrics1), figsize=(14, 5))
 for ax, metric in zip(axes, metrics1):
-    bars = ax.bar(df_05["Label"], df_05[metric], color=["#4C9BE8", "#F5A623", "#6BCB77"], edgecolor="white")
+    bars = ax.bar(df_05["Label"], df_05[metric], color=[{"Eredeti": "#4C9BE8", "Undersampling": "#F5A623", "SMOTE": "#6BCB77", "Oversampling": "#B07CC6"}[l] for l in df_05["Label"]], edgecolor="white")
     ax.set_ylim(0, 1)
     ax.set_title(metric, fontsize=12)
     ax.set_xticks(range(len(df_05["Label"])))
@@ -305,13 +304,53 @@ plt.savefig("results/abra1_default_kuszob.png", dpi=150)
 plt.close()
 print("1. abra mentve: results/abra1_default_kuszob.png")
 
-# 2. ÁBRA: legjobb CatBoost vs Döntési fa vs Dummy Baseline
-best_cat = cat_df[~cat_df["Mintavetel"].str.contains("0.5 küszöb")].sort_values("AUC", ascending=False).iloc[[0]]
-baseline_row = results_df[results_df["Modell"] == "Baseline (mindig 0)"].iloc[[0]]
-dt_row = results_df[results_df["Modell"] == "Döntési fa"].iloc[[0]]
-df2 = pd.concat([baseline_row, dt_row, best_cat])
-df2["Label"] = ["Dummy baseline", "Döntési fa", "CatBoost"]
-colors2 = ["#999999", "#F5A623", "#4C9BE8"]
+# 2. ÁBRA: a legjobb CatBoost két különböző küszöbbel
+#  — Dummy baseline, Recall-t maximalizáló és Precision-t maximalizáló küszöb
+y_prob_best = best_cat_model.predict_proba(X_test)[:, 1]
+y_test_best = y_test.astype(int)
+
+y_prob_val = best_cat_model.predict_proba(X_val)[:, 1]
+y_val_int = y_val.astype(int)
+
+def eval_thresh(t, y_true, y_prob):
+    rep = classification_report(y_true, (y_prob >= t).astype(int),
+                                output_dict=True, zero_division=0)
+    return {
+        "AUC":       round(roc_auc_score(y_true, y_prob), 4),
+        "Kuszob":    round(float(t), 2),
+        "Recall":    round(rep["1"]["recall"], 4),
+        "Precision": round(rep["1"]["precision"], 4),
+        "F1":        round(rep["1"]["f1-score"], 4),
+        "Accuracy":  round(rep["accuracy"], 4),
+    }
+
+# A küszöböket a VALIDÁCIÓS halmazon választjuk, az eredményt a teszthalmazon mérjük
+thresholds = np.arange(0.05, 0.95, 0.01)
+cands_val = [eval_thresh(t, y_val_int, y_prob_val) for t in thresholds]
+# Precision max: a legnagyobb Precision, de a Recall legalább 0.05 (különben egy nagyon magas
+# küszöb néhány esetre 1.0 Precisiont adna, a teszthalmazon pedig senkit nem jósolna betegnek)
+# Egyenlőség esetén a nagyobb Recall.
+ok_p = [r for r in cands_val if r["Recall"] >= 0.05]
+prec_thr = max(ok_p or cands_val, key=lambda r: (r["Precision"], r["Recall"]))["Kuszob"]
+# Recall max: a legnagyobb Recall, megszorítás nélkül; egyenlőség esetén a magasabb küszöb
+recall_thr = max(cands_val, key=lambda r: (r["Recall"], r["Kuszob"]))["Kuszob"]
+# max_rp: a Recall és a Precision ÁTLAGA a legnagyobb, Precision >= 0.30 feltétellel
+ok = [r for r in cands_val if r["Precision"] >= 0.30]
+sum_thr = max(ok or cands_val, key=lambda r: (r["Recall"] + r["Precision"]) / 2)["Kuszob"]
+
+prec_best   = eval_thresh(prec_thr, y_test_best, y_prob_best)
+recall_best = eval_thresh(recall_thr, y_test_best, y_prob_best)
+sum_best    = eval_thresh(sum_thr, y_test_best, y_prob_best)
+print(f"Recall-max modell (teszt): {recall_best}")
+print(f"Precision-max modell (teszt): {prec_best}")
+print(f"max_rp modell (teszt): {sum_best}")
+
+baseline_row = results_df[results_df["Modell"] == "Baseline (mindig 0)"].iloc[0]
+dummy_row = {m: baseline_row[m] for m in ["AUC", "Kuszob", "Recall", "Precision", "F1", "Accuracy"]}
+
+df2 = pd.DataFrame([dummy_row, recall_best, prec_best, sum_best])
+df2["Label"] = ["Dummy", "max_recall", "max_precision", "max_rp"]
+colors2 = ["#999999", "#6BCB77", "#F5A623", "#B07CC6"]
 
 metrics2 = ["Recall", "Precision", "F1", "Accuracy", "AUC"]
 fig, axes = plt.subplots(1, len(metrics2), figsize=(14, 5))
@@ -320,42 +359,37 @@ for ax, metric in zip(axes, metrics2):
                   color=colors2, edgecolor="white", width=0.5)
     ax.set_ylim(0, 1)
     ax.set_title(metric, fontsize=12)
+    ax.set_xticks(range(len(df2)))
+    ax.set_xticklabels(df2["Label"], rotation=30, ha="right", fontsize=8)
     for bar in bars:
         ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
                 f"{bar.get_height():.2f}", ha="center", fontsize=10)
-plt.suptitle("Legjobb modellünk vs Baseline vs Dummy", fontsize=13)
+plt.suptitle("Metrikák", fontsize=13)
 plt.tight_layout()
 plt.savefig("results/abra2_modell_vs_baseline.png", dpi=150)
 plt.close()
 print("2. abra mentve: results/abra2_modell_vs_baseline.png")
 
-# ----------------- 6. Feature importance, SHAP, beeswarm -----------------------
-
-# CatBoost feature importance 
-# — összes változó, hogy látszódjon melyik lényegtelen
-print("==================== Feature importance ===================")
-importances = best_cat_model.get_feature_importance()
-fi_df = pd.DataFrame({
-    "Változó": [hu_names.get(c, c) for c in X.columns],
-    "Fontosság": importances
-}).sort_values("Fontosság", ascending=True)
-
-colors_fi = ["#CCCCCC" if v < 2 else "#4C9BE8" for v in fi_df["Fontosság"]]
-
-fig, ax = plt.subplots(figsize=(8, 8))
-bars = ax.barh(fi_df["Változó"], fi_df["Fontosság"], color=colors_fi, edgecolor="white")
-ax.set_xlabel("Fontosság (%)")
-ax.set_title("CatBoost — változók fontossága", fontsize=13)
-ax.axvline(x=2, color="#999999", linestyle="--", linewidth=1)
-ax.text(2.1, 0.5, "<2% — elhanyagolható", color="#999999", fontsize=8, va="bottom")
-for bar in bars:
-    ax.text(bar.get_width() + 0.1, bar.get_y() + bar.get_height() / 2,
-            f"{bar.get_width():.1f}", va="center", fontsize=8)
+# 2/b ÁBRA: max_recall és max_precision 2x2-es tévesztési mátrixa
+# Az adat: a közös, érintetlen teszthalmaz (X_test, y_test); a jóslat a legjobb CatBoost
+# (best_cat_model) valószínűségeiből jön, a két modellnél más-más küszöbbel.
+fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+for ax, (name, r) in zip(axes, [("max_recall", recall_best), ("max_precision", prec_best),
+                                ("max_rp", sum_best)]):
+    cm = confusion_matrix(y_test_best, (y_prob_best >= r["Kuszob"]).astype(int), labels=[0, 1])
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False, ax=ax,
+                xticklabels=["Nem diabéteszes", "Diabéteszes"],
+                yticklabels=["Nem diabéteszes", "Diabéteszes"])
+    ax.set_xlabel("Jósolt")
+    ax.set_ylabel("Valós")
+    ax.set_title(name)
+plt.suptitle("Tévesztési mátrix a teszthalmazon", fontsize=12)
 plt.tight_layout()
-plt.savefig("results/feature_importance.png", dpi=150)
+plt.savefig("results/abra2b_confusion_matrix.png", dpi=150)
 plt.close()
-print("Feature importance ábra mentve: results/feature_importance.png")
+print("2/b abra mentve: results/abra2b_confusion_matrix.png")
 
+# ----------------- 6. SHAP, beeswarm -----------------------
 
 # SHAP
 print("SHAP érték számítása...")
